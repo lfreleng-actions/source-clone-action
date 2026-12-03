@@ -182,3 +182,62 @@ jobs:
             exit 1
           fi
           echo "- GitHub working tree: $repo" >> "$GITHUB_STEP_SUMMARY"
+
+  # The tests job puts the branch's CLI on PATH first, so the action's
+  # own install step never runs there. Here nothing installs uv or
+  # source-clone before the action, so the action has to build the CLI
+  # from its own tree and uv.lock.
+  own-install:
+    name: "Test Action Install"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      # Harden the runner used by this workflow
+      # yamllint disable-line rule:line-length
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: 'audit'
+
+      - name: "Checkout repository"
+        # yamllint disable-line rule:line-length
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Test GitHub Action: own install [github.com]"
+        uses: $/
+        with:
+          host: "github.com/lfreleng-actions"
+          github-token: ${{ github.token }}
+          output-path: "action-own-install"
+          include-projects: "source-clone-action"
+          mirror: "auto"
+          use-https: "true"
+
+      - name: "Validate the action's own install"
+        shell: bash
+        run: |
+          status=0
+          cli=$(command -v source-clone) || cli=""
+          wrapper="$RUNNER_TEMP/source-clone-action/bin/source-clone"
+          if [ "$cli" != "$wrapper" ]; then
+            echo "::error::source-clone on PATH is '$cli'," \
+              "not the action's wrapper"
+            status=1
+          fi
+          version=$(source-clone --version 2>&1) || version=""
+          if [[ "$version" != *" 0.0.0+g"* ]]; then
+            echo "::error::source-clone --version reports '$version'," \
+              "not a build of this commit"
+            status=1
+          fi
+          repo="action-own-install/source-clone-action"
+          if [ "$(git -C "$repo" rev-parse --is-inside-work-tree \
+            2>/dev/null)" != "true" ] || [ ! -f "$repo/action.yaml" ]; then
+            echo "::error::$repo is not a working-tree clone"
+            status=1
+          fi
+          echo "- Own install: $cli ($version)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
