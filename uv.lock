@@ -909,6 +909,10 @@ dev = [
 ]
 
 [package.dev-dependencies]
+build = [
+    { name = "hatch-vcs" },
+    { name = "hatchling" },
+]
 dev = [
     { name = "git-filter-repo" },
     { name = "hatch-vcs" },
@@ -938,6 +942,10 @@ requires-dist = [
 provides-extras = ["dev"]
 
 [package.metadata.requires-dev]
+build = [
+    { name = "hatch-vcs", specifier = ">=0.5.0,<1.0.0" },
+    { name = "hatchling", specifier = ">=1.27.0,<2.0.0" },
+]
 dev = [
     { name = "git-filter-repo", specifier = ">=2.47.0" },
     { name = "hatch-vcs", specifier = ">=0.5.0" },

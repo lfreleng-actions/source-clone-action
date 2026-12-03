@@ -414,3 +414,12 @@ dev = [
     "pytest-mock>=3.15.1",
     "types-pyyaml>=6.0.12.20250915",
 ]
+# The build backend, mirroring [build-system] requires (keep the two in
+# step; tests/test_build_lock.py checks). uv does not lock build-system
+# requirements, so the composite action installs this group from
+# uv.lock and builds without isolation: the pinned commit and its lock
+# then decide the build code too, not whichever release is newest.
+build = [
+    "hatchling>=1.27.0,<2.0.0",
+    "hatch-vcs>=0.5.0,<1.0.0",
+]
