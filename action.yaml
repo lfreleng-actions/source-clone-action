@@ -283,8 +283,9 @@ inputs:
     default: "false"
   build-from-source:
     description: >-
-      Build CLI from the action's own source instead of
-      installing from PyPI (useful for testing unreleased code)
+      Deprecated and ignored. The action always builds the CLI
+      from the commit the caller pins, so this input changes
+      nothing; it stays accepted so existing callers keep working.
     required: false
     default: "false"
 
@@ -439,13 +440,12 @@ runs:
       if: steps.source-clone-cli.outputs.installed != 'true'
       shell: bash
       env:
-        INPUT_BUILD_FROM_SOURCE: ${{ inputs.build-from-source }}
+        ACTION_REF: ${{ github.action_ref }}
         PYTHON: ${{ steps.setup-python.outputs.python-path }}
       # The only $GITHUB_PATH write below appends a path under the
-      # runner-provided $HOME ("$HOME/.local/bin") so the source-clone
-      # wrapper is on PATH for the subsequent clone step; the value is
-      # not derived from any action input or other user-controllable
-      # source.
+      # runner-provided $RUNNER_TEMP so the source-clone wrapper is on
+      # PATH for the subsequent clone step; the value is not derived
+      # from any action input or other user-controllable source.
       run: | # zizmor: ignore[github-env]
         # Install uv if not available
         if ! command -v uv &> /dev/null; then
@@ -454,28 +454,49 @@ runs:
           export PATH="$HOME/.cargo/bin:$PATH"
         fi
 
-        if [ "${INPUT_BUILD_FROM_SOURCE}" = "true" ]; then
-          # Build and install from the action's own source tree
-          echo "Building source-clone from source..."
-          echo "Source path: $GITHUB_ACTION_PATH"
-          uv tool install --python "$PYTHON" "$GITHUB_ACTION_PATH"
-        else
-          # Install from PyPI using uvx (isolated environment)
-          echo "Installing source-clone from PyPI..."
-          uvx --python "$PYTHON" source-clone --help > /dev/null || {
-            echo "Failed to install source-clone via uvx"
-            exit 1
-          }
+        # hatch-vcs takes the version from git, which the runner's copy of an
+        # action lacks. Name what runs instead: a release tag gives its
+        # version, a commit its abbreviated SHA.
+        version=""
+        for ref in "$ACTION_REF" \
+          "$(git -C "$GITHUB_ACTION_PATH" rev-parse HEAD 2>/dev/null || true)"
+        do
+          if [[ "$ref" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+            break
+          elif [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            version="0.0.0+g${ref:0:12}"
+            break
+          fi
+        done
+        export SETUPTOOLS_SCM_PRETEND_VERSION="${version:-0.0.0+dev}"
+        # Outside the action's directory, which for './' is the caller's
+        # workspace.
+        venv="$RUNNER_TEMP/source-clone-action/venv"
+        export UV_PROJECT_ENVIRONMENT="$venv"
+        # Dependencies and the build backend from uv.lock first, then the
+        # project alone, built without isolation against that locked backend.
+        # uv's cache keys for a local project leave out its source and the
+        # pretend version, so rebuild it rather than reuse a cached wheel
+        # from an earlier revision of a reused checkout.
+        uv_args=(--project "$GITHUB_ACTION_PATH" --no-config --python "$PYTHON"
+          --locked --no-dev --group build --no-editable --quiet)
+        uv sync "${uv_args[@]}" --no-install-project
+        uv sync "${uv_args[@]}" --no-build-isolation-package source-clone \
+          --reinstall-package source-clone
 
-          # Create wrapper so source-clone is available in PATH; it
-          # pins the same interpreter as the install above
-          mkdir -p "$HOME/.local/bin"
-          printf '#!/bin/bash\nexec uvx --python %q source-clone "$@"\n' \
-            "$PYTHON" > "$HOME/.local/bin/source-clone"
-          chmod +x "$HOME/.local/bin/source-clone"
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-        fi
+        # A wrapper, so the clone step finds source-clone on PATH without the
+        # environment's python and other commands landing there too. It sits
+        # beside the environment, which the runner deletes with RUNNER_TEMP
+        # after the job: a wrapper under $HOME would outlive it on a reused
+        # runner and fail the next job's check for an installed CLI.
+        wrapper_dir="$RUNNER_TEMP/source-clone-action/bin"
+        mkdir -p "$wrapper_dir"
+        printf '#!/bin/bash\nexec %q "$@"\n' "$venv/bin/source-clone" \
+          > "$wrapper_dir/source-clone"
+        chmod +x "$wrapper_dir/source-clone"
+        export PATH="$wrapper_dir:$PATH"
+        echo "$wrapper_dir" >> "$GITHUB_PATH"
 
         # Verify installation
         source-clone --version
@@ -674,7 +695,7 @@ runs:
         # working copies, for tools that read files. The source is
         # detected as the CLI detects it: the source-type input, else the
         # SOURCE_TYPE variable, else the host. One flag is always passed,
-        # so the result never depends on the CLI release uvx resolves.
+        # so the result never depends on the CLI's default.
         mirror="${INPUT_MIRROR:-false}"
         mirror="${mirror,,}"
         if [ "$mirror" = "auto" ]; then

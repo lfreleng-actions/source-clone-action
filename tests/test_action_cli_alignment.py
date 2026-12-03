@@ -618,32 +618,6 @@ def install_script(action_yaml: dict[str, Any]) -> str:
 class TestActionRunsSourceClone:
     """The Action installs and runs the CLI as ``source-clone``."""
 
-    def test_install_step_uses_source_clone(self, install_script: str) -> None:
-        assert 'uvx --python "$PYTHON" source-clone --help' in install_script
-        assert "exec uvx --python %q source-clone " in install_script
-        assert '"$HOME/.local/bin/source-clone"' in install_script
-        assert "gerrit-clone" not in install_script
-
-    def test_install_step_pins_its_interpreter(
-        self, action_yaml: dict[str, Any]
-    ) -> None:
-        """uv gets setup-python's interpreter, not one the caller's env picks."""
-        steps = action_yaml["runs"]["steps"]
-        setup = next(s for s in steps if s.get("id") == "setup-python")
-        assert setup["uses"].startswith("actions/setup-python@")
-        assert setup["with"]["update-environment"] is False
-        install = next(s for s in steps if "uvx " in s.get("run", ""))
-        assert (
-            install["env"]["PYTHON"] == "${{ steps.setup-python.outputs.python-path }}"
-        )
-        script = install["run"]
-        assert 'uv tool install --python "$PYTHON" ' in script
-        for line in script.splitlines():
-            words = line.split()
-            if words[:1] == ["uvx"] or words[:3] == ["uv", "tool", "install"]:
-                assert "--python" in words, line
-        assert "exec uvx --python %q " in script
-
     def test_preinstalled_cli_skips_python_setup_and_install(
         self, action_yaml: dict[str, Any]
     ) -> None:
@@ -701,7 +675,6 @@ def _wrapper_script(install_script: str) -> str:
     return "\n".join(lines[start : end + 1])
 
 
-@pytest.mark.xfail(strict=True, reason="the action still runs uvx")
 class TestActionBuildsItsOwnSource:
     """The action installs the CLI from its own tree and ``uv.lock``."""
 
@@ -890,7 +863,7 @@ class TestActionMirrorInput:
     """The action makes working copies unless ``mirror`` is ``true``.
 
     It always passes ``--mirror`` or ``--no-mirror``, so what it does
-    never depends on the CLI release ``uvx`` resolves.
+    never depends on the CLI's default.
     """
 
     @staticmethod
