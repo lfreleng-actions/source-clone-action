@@ -11,7 +11,10 @@ instead of `--output-path` in the action's shell script.
 from __future__ import annotations
 
 import inspect
+import os
 import re
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -596,14 +599,20 @@ class TestNoEmptyExpressions:
         )
 
 
+INSTALL_STEP = "Install and setup source-clone CLI"
+
+
+def _install_step(action_yaml: dict[str, Any]) -> dict[str, Any]:
+    for step in action_yaml["runs"]["steps"]:
+        if step.get("name") == INSTALL_STEP:
+            return dict(step)
+    raise ValueError("Could not find the install step in action.yaml")
+
+
 @pytest.fixture
 def install_script(action_yaml: dict[str, Any]) -> str:
     """The run block of the step that installs the CLI."""
-    for step in action_yaml["runs"]["steps"]:
-        script = step.get("run", "")
-        if "uvx " in script:
-            return str(script)
-    raise ValueError("Could not find the install step in action.yaml")
+    return str(_install_step(action_yaml)["run"])
 
 
 class TestActionRunsSourceClone:
@@ -645,7 +654,7 @@ class TestActionRunsSourceClone:
         assert "command -v source-clone " in probe["run"]
         assert "installed=true" in probe["run"]
         assert "installed=false" in probe["run"]
-        install = next(s for s in steps if "uvx " in s.get("run", ""))
+        install = _install_step(action_yaml)
         assert ids.index("source-clone-cli") < ids.index("setup-python")
         assert ids.index("setup-python") < steps.index(install)
         gate = "steps.source-clone-cli.outputs.installed != 'true'"
@@ -655,6 +664,208 @@ class TestActionRunsSourceClone:
     def test_command_array_starts_source_clone(self, action_shell_script: str) -> None:
         assert "cmd=(source-clone clone)" in action_shell_script
         assert "gerrit-clone" not in action_shell_script
+
+
+# The install step's two uv sync calls share these arguments.
+UV_SYNC_ARGS = [
+    "--project",
+    "$GITHUB_ACTION_PATH",
+    "--no-config",
+    "--python",
+    "$PYTHON",
+    "--locked",
+    "--no-dev",
+    "--group",
+    "build",
+    "--no-editable",
+]
+
+
+def _version_script(install_script: str) -> str:
+    """The lines of the install step that derive the CLI's version."""
+    lines = install_script.splitlines()
+    start = lines.index('version=""')
+    end = next(
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("export SETUPTOOLS_SCM_PRETEND_VERSION=")
+    )
+    return "\n".join(lines[start : end + 1])
+
+
+def _wrapper_script(install_script: str) -> str:
+    """The lines of the install step that write the wrapper onto PATH."""
+    lines = install_script.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("wrapper_dir="))
+    end = lines.index('echo "$wrapper_dir" >> "$GITHUB_PATH"')
+    return "\n".join(lines[start : end + 1])
+
+
+@pytest.mark.xfail(strict=True, reason="the action still runs uvx")
+class TestActionBuildsItsOwnSource:
+    """The action installs the CLI from its own tree and ``uv.lock``."""
+
+    def test_install_step_pins_its_interpreter(
+        self, action_yaml: dict[str, Any]
+    ) -> None:
+        """uv gets setup-python's interpreter, not one the caller's env picks."""
+        steps = action_yaml["runs"]["steps"]
+        setup = next(s for s in steps if s.get("id") == "setup-python")
+        assert setup["uses"].startswith("actions/setup-python@")
+        assert setup["with"]["update-environment"] is False
+        install = _install_step(action_yaml)
+        assert (
+            install["env"]["PYTHON"] == "${{ steps.setup-python.outputs.python-path }}"
+        )
+        assert install["env"]["ACTION_REF"] == "${{ github.action_ref }}"
+
+    def test_uv_sync_installs_from_the_lock(self, install_script: str) -> None:
+        match = re.search(r"^uv_args=\((.*?)\)$", install_script, re.M | re.S)
+        assert match is not None, "no uv_args array in the install step"
+        uv_args = shlex.split(match.group(1).replace("\n", " "))
+        assert uv_args[: len(UV_SYNC_ARGS)] == UV_SYNC_ARGS
+        syncs = [
+            shlex.split(line)
+            for line in install_script.replace("\\\n", " ").splitlines()
+            if line.split()[:2] == ["uv", "sync"]
+        ]
+        assert syncs == [
+            ["uv", "sync", "${uv_args[@]}", "--no-install-project"],
+            [
+                "uv",
+                "sync",
+                "${uv_args[@]}",
+                "--no-build-isolation-package",
+                "source-clone",
+                "--reinstall-package",
+                "source-clone",
+            ],
+        ]
+
+    def test_no_release_from_pypi(self, install_script: str) -> None:
+        assert not re.search(r"\buvx\b", install_script)
+        assert "uv tool install" not in install_script
+
+    def test_wrapper_execs_the_environment_cli(self, install_script: str) -> None:
+        assert 'venv="$RUNNER_TEMP/source-clone-action/venv"' in install_script
+        assert 'export UV_PROJECT_ENVIRONMENT="$venv"' in install_script
+        assert (
+            "printf '#!/bin/bash\\nexec %q \"$@\"\\n' "
+            '"$venv/bin/source-clone"' in install_script
+        )
+        assert 'wrapper_dir="$RUNNER_TEMP/source-clone-action/bin"' in install_script
+        assert '> "$wrapper_dir/source-clone"' in install_script
+        assert "gerrit-clone" not in install_script
+
+    def test_wrapper_leaves_with_the_job(
+        self, action_yaml: dict[str, Any], install_script: str, tmp_path: Path
+    ) -> None:
+        """Nothing the install writes outlives the job's RUNNER_TEMP.
+
+        The runner clears RUNNER_TEMP after every job and keeps HOME. A
+        wrapper under HOME on a reused runner would outlive the
+        environment it execs, and the next job's check for an installed
+        CLI would run it and fail.
+        """
+        home = tmp_path / "runner-home"
+        home.mkdir()
+        runner_temp = tmp_path / "temp"
+        venv = runner_temp / "source-clone-action" / "venv"
+        (venv / "bin").mkdir(parents=True)
+        cli = venv / "bin" / "source-clone"
+        cli.write_text('#!/bin/bash\necho "built $*"\n')
+        cli.chmod(0o755)
+        github_path = tmp_path / "github_path"
+        bash = shutil.which("bash")
+        assert bash is not None
+        result = subprocess.run(
+            [
+                bash,
+                "-eo",
+                "pipefail",
+                "-c",
+                f"venv={shlex.quote(str(venv))}\n"
+                + _wrapper_script(install_script)
+                + "\nsource-clone --version",
+            ],
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_PATH": str(github_path),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout == "built --version\n"
+        added = github_path.read_text().splitlines()
+        assert added
+        assert all(Path(entry).is_relative_to(runner_temp) for entry in added)
+        assert list(home.rglob("*")) == []
+
+        # The job ends; the next one on this runner probes for a CLI.
+        shutil.rmtree(runner_temp)
+        probe = next(
+            s for s in action_yaml["runs"]["steps"] if s.get("id") == "source-clone-cli"
+        )
+        output = tmp_path / "github_output"
+        subprocess.run(
+            [bash, "-eo", "pipefail", "-c", probe["run"]],
+            env={
+                "PATH": os.pathsep.join(
+                    [str(home / ".local" / "bin"), *added, str(Path(bash).parent)]
+                ),
+                "HOME": str(home),
+                "GITHUB_OUTPUT": str(output),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert output.read_text() == "installed=false\n"
+
+    def test_build_from_source_is_ignored(self, action_yaml: dict[str, Any]) -> None:
+        """Callers may still pass the input; no step reads it."""
+        build_input = action_yaml["inputs"]["build-from-source"]
+        assert build_input["default"] == "false"
+        assert "deprecated" in build_input["description"].lower()
+        steps = yaml.safe_dump(action_yaml["runs"]["steps"])
+        assert "build-from-source" not in steps
+        assert "BUILD_FROM_SOURCE" not in steps
+
+    @pytest.mark.parametrize(
+        ("ref", "version"),
+        [
+            ("v1.2.3", "1.2.3"),
+            ("1.2.3", "1.2.3"),
+            ("0123456789abcdef0123456789abcdef01234567", "0.0.0+g0123456789ab"),
+            ("main", "0.0.0+dev"),
+        ],
+    )
+    def test_version_names_the_pinned_ref(
+        self, install_script: str, tmp_path: Path, ref: str, version: str
+    ) -> None:
+        action_path = tmp_path / "action"
+        action_path.mkdir()
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                _version_script(install_script)
+                + '\nprintf %s "$SETUPTOOLS_SCM_PRETEND_VERSION"',
+            ],
+            env={
+                "PATH": os.environ["PATH"],
+                "ACTION_REF": ref,
+                "GITHUB_ACTION_PATH": str(action_path),
+                "GIT_CEILING_DIRECTORIES": str(tmp_path),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout == version
 
 
 def test_ci_runs_source_clone() -> None:
