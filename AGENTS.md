@@ -33,15 +33,22 @@ a pull request, not the full set:
 
 ## Repository specifics
 
-Unless `source-clone` is already on `PATH` or the caller sets
-`build-from-source: true`, the action runs an unpinned `source-clone`
-release from PyPI (`uvx source-clone`), not the CLI at the commit the
-caller pins. A new CLI release has to keep accepting every option that an
-earlier `action.yaml` passes: renaming or removing one breaks callers
-on that default route whose pinned action commit predates the change.
-Action commits from before the rename run `uvx gerrit-clone` instead,
-and keep getting the last `gerrit-clone` release from PyPI, so later
-`source-clone` releases never reach them. The package installs no
-`gerrit-clone` command: that name belongs to the old package.
-CI puts this branch's CLI on `PATH` first, so it never takes that
-route and cannot catch the breakage.
+Unless `source-clone` is already on `PATH`, the action builds the CLI
+from its own source: the tree the runner fetched for the ref the
+caller pins, with the dependencies and build backend that `uv.lock`
+pins. The action ignores `build-from-source`, a deprecated input.
+That holds from v4.1.0. Action releases before it run an unpinned
+`source-clone` release from PyPI (`uvx source-clone`) by default, so
+a new CLI release has to keep accepting every option that an earlier
+`action.yaml` passes: renaming or removing one breaks callers whose
+pinned action commit predates v4.1.0. Action commits from before the
+rename run `uvx gerrit-clone` instead, and keep getting the last
+`gerrit-clone` release from PyPI, so later `source-clone` releases
+never reach them. The package installs no `gerrit-clone` command: that
+name belongs to the old package. CI covers both routes of the current
+action: the `tests` job puts this branch's CLI on `PATH` first, and
+the `own-install` job installs nothing first, so the action builds the
+CLI itself. Neither job runs an earlier `action.yaml` against this
+branch's CLI, so CI cannot catch that breakage. Keep the `build`
+dependency group in step with `[build-system] requires`;
+`tests/test_build_lock.py` checks.
