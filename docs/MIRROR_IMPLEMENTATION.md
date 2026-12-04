@@ -138,8 +138,8 @@ mirror:
 ```
 
 The clone step passes `--mirror` for `true`, and `--no-mirror` otherwise,
-always one or the other so the result never depends on the CLI release
-`uvx` resolves. `auto` mirrors Gerrit sources and makes working copies of
+always one or the other so the result never depends on the CLI's
+default. `auto` mirrors Gerrit sources and makes working copies of
 GitHub sources.
 
 ### 7. Documentation Changes (`README.md`)
